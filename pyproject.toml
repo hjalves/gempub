@@ -1,0 +1,19 @@
+[project]
+name = "epub2gemini"
+version = "0.1.0"
+description = "Convert EPUB books into Gemini capsules (gemtext)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+epub2gemini = "epub2gemini.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

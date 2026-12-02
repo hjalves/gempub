@@ -1,0 +1,287 @@
+"""EPUB -> Gemini capsule (a directory of .gmi files plus assets)."""
+
+from __future__ import annotations
+
+import posixpath
+import re
+import shutil
+import unicodedata
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import quote, urlparse
+
+from .epub import Book, decode, open_epub, resolve
+from .gemtext import Context, Renderer, Section, section_to_lines
+from .html import parse_html
+
+PH = re.compile(r"\x00L([^\x00]*)\x00")  # placeholder for an internal link: \x00L<path>#<frag>\x00
+
+
+@dataclass
+class Options:
+    split: bool = True  # split files at TOC anchors
+    single: bool = False  # whole book in one index.gmi
+    images: bool = True
+    links: bool = True  # emit link lines for links inside the text
+    nav: bool = True  # prev/next/contents links on each page
+    min_chars: int = 200  # pages with less prose than this are merged into the next one
+
+
+@dataclass
+class OutSection:
+    doc: str
+    section: Section
+    title: str = ""
+    filename: str = ""
+    from_toc: bool = False
+    extra_docs: list[str] = field(default_factory=list)  # docs joined onto this section
+    ids: list[tuple[str, str]] = field(default_factory=list)  # (doc, element id) on this page
+
+
+def slugify(text: str, maxlen: int = 40) -> str:
+    text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
+    text = re.sub(r"[^A-Za-z0-9]+", "-", text).strip("-").lower()
+    return text[:maxlen].rstrip("-")
+
+
+def link_quote(path: str) -> str:
+    return quote(path, safe="/-_.~")
+
+
+def convert(epub_path: str, out_dir: str, opts: Options | None = None) -> list[str]:
+    opts = opts or Options()
+    book = open_epub(epub_path)
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    opf_dir = posixpath.dirname(book.opf_path)
+    assets: dict[str, str] = {}  # zip path -> output relative path
+    spine_set = set(book.spine)
+
+    def asset_target(path: str) -> str | None:
+        if not opts.images or not book.exists(path):
+            return None
+        if path not in assets:
+            rel = posixpath.relpath(path, opf_dir) if opf_dir else path
+            if rel.startswith(".."):
+                rel = path
+            assets[path] = "assets/" + rel
+        return link_quote(assets[path])
+
+    # Split points: TOC fragments, per document
+    split_ids: dict[str, set[str]] = {}
+    if opts.split and not opts.single:
+        for e in book.toc:
+            if e.fragment and e.path in spine_set:
+                split_ids.setdefault(e.path, set()).add(e.fragment)
+
+    # 1. Render every spine document into sections, with link placeholders
+    sections: list[OutSection] = []
+    for doc in book.spine:
+        if not book.exists(doc):
+            continue
+        root = parse_html(decode(book.read(doc)))
+
+        def link(href: str, doc=doc) -> str | None:
+            scheme = urlparse(href).scheme
+            if scheme:
+                return href if opts.links or scheme not in ("http", "https") else None
+            path, frag = resolve(doc, href)
+            if path in spine_set:
+                return f"\x00L{path}#{frag}\x00"
+            return asset_target(path)
+
+        def asset(href: str, doc=doc) -> str | None:
+            path, _ = resolve(doc, href)
+            return asset_target(path)
+
+        ctx = Context(link=link, asset=asset, split_ids=split_ids.get(doc, set()),
+                      links_mode="after" if opts.links else "none")
+        for s in Renderer(ctx).render(root):
+            sections.append(OutSection(doc, s, ids=[(doc, i) for i in s.ids]))
+
+    # TOC labels by (doc, anchor)
+    toc_label: dict[tuple[str, str | None], str] = {}
+    for e in book.toc:
+        toc_label.setdefault((e.path, e.fragment or None), e.label)
+
+    for o in sections:
+        lbl = toc_label.get((o.doc, o.section.anchor))
+        if lbl is None and o.section.anchor is None:
+            # a TOC entry may point at the first id of the document
+            for i in o.section.ids[:1]:
+                lbl = toc_label.get((o.doc, i))
+        if lbl:
+            o.title, o.from_toc = lbl, True
+        else:
+            o.title = o.section.heading or ""
+
+    # 2. Drop empty sections; their ids (and TOC titles) move to the next section of the same doc
+    kept: list[OutSection] = []
+    pending: list[OutSection] = []
+    for o in sections:
+        if not o.section.has_content():
+            pending.append(o)
+            continue
+        for p in pending:
+            if p.doc == o.doc:
+                o.ids[:0] = p.ids
+                if p.from_toc and not o.from_toc:
+                    o.title, o.from_toc = p.title, True
+        pending = []
+        kept.append(o)
+    sections = kept
+
+    # 2a. With a TOC, an EPUB file that no TOC entry points at, and that has no heading, is
+    # usually a chapter continued in the next file (Gutenberg splits long chapters): join it
+    # to the page before.
+    if opts.split and not opts.single and book.toc:
+        joined: list[OutSection] = []
+        for o in sections:
+            if (joined and o.section.anchor is None and not o.from_toc
+                    and not o.section.heading):
+                prev = joined[-1]
+                prev.section.blocks.extend(o.section.blocks)
+                prev.ids.extend(o.ids)
+                prev.extra_docs += [o.doc, *o.extra_docs]
+            else:
+                joined.append(o)
+        sections = joined
+
+    # 2b. Pages with (almost) no prose -- a cover, a title page, a "Part One" heading -- are
+    # merged into the page that follows them.
+    if not opts.single:
+        merged: list[OutSection] = []
+        carry: OutSection | None = None
+        sizes = {id(o): o.section.text_size() for o in sections}
+        for o in sections:
+            if carry is not None:
+                o.section.blocks[:0] = carry.section.blocks
+                o.ids[:0] = carry.ids
+                o.extra_docs += [carry.doc, *carry.extra_docs]
+                if carry.from_toc or (carry.title and not o.from_toc):
+                    o.title, o.from_toc = carry.title, carry.from_toc
+                carry = None
+            if sizes[id(o)] < opts.min_chars and o is not sections[-1]:
+                carry = o
+            else:
+                merged.append(o)
+        sections = merged
+
+    # 3. Name files and build the link map
+    first_of_doc: dict[str, OutSection] = {}
+    by_id: dict[tuple[str, str], OutSection] = {}
+    width = max(2, len(str(len(sections))))
+    for n, o in enumerate(sections, 1):
+        if not o.title:
+            o.title = f"Section {n}"
+        if opts.single:
+            o.filename = "index.gmi"
+        else:
+            slug = slugify(o.title)
+            o.filename = f"{n:0{width}d}{'-' + slug if slug else ''}.gmi"
+        for d in [o.doc, *o.extra_docs]:
+            first_of_doc.setdefault(d, o)
+        for key in o.ids:
+            by_id.setdefault(key, o)
+
+    def target_of(path: str, frag: str) -> OutSection | None:
+        if frag and (path, frag) in by_id:
+            return by_id[(path, frag)]
+        return first_of_doc.get(path)
+
+    def resolve_lines(lines: list[str], here: str) -> list[str]:
+        res = []
+        for ln in lines:
+            if "\x00" in ln:
+                m = PH.search(ln)
+                path, _, frag = m.group(1).partition("#")
+                t = target_of(path, frag)
+                if t is None or t.filename == here:
+                    continue  # link into the same page (or nowhere): useless in gemtext
+                ln = PH.sub(link_quote(t.filename), ln)
+            res.append(ln)
+        return res
+
+    title = book.title or Path(epub_path).stem
+    written: list[str] = []
+
+    # 4. Index page
+    idx: list[str] = [f"# {title}", ""]
+    if book.authors:
+        idx.append("by " + ", ".join(book.authors))
+        idx.append("")
+    if book.description:
+        for para in re.split(r"\n\s*\n", book.description.strip()):
+            idx.append(re.sub(r"\s+", " ", para).strip())
+            idx.append("")
+    if book.cover and opts.images:
+        t = asset_target(book.cover)
+        if t:
+            idx.append(f"=> {t} [Cover image]")
+            idx.append("")
+
+    if opts.single:
+        body: list[str] = []
+        for o in sections:
+            body.extend(section_to_lines(o.section.blocks))
+            body.append("")
+        idx.extend(resolve_lines(body, "index.gmi"))
+    else:
+        idx.append("## Contents")
+        idx.append("")
+        listed = set()
+        if book.toc:
+            for e in book.toc:
+                t = target_of(e.path, e.fragment)
+                if t is None:
+                    continue
+                listed.add(t.filename)
+                idx.append(f"=> {link_quote(t.filename)} {'· ' * e.depth}{e.label}")
+        if not listed:
+            # no usable TOC: list every page instead
+            for o in sections:
+                idx.append(f"=> {link_quote(o.filename)} {o.title}")
+
+    meta = []
+    if book.language:
+        meta.append(f"Language: {book.language}")
+    if book.date:
+        meta.append(f"Date: {book.date[:10]}")
+    if book.publisher:
+        meta.append(f"Publisher: {book.publisher}")
+    if meta:
+        idx += [""] + meta
+    (out / "index.gmi").write_text("\n".join(idx).rstrip() + "\n")
+    written.append("index.gmi")
+
+    # 5. Chapter pages
+    if not opts.single:
+        for n, o in enumerate(sections):
+            lines: list[str] = []
+            if opts.nav:
+                lines += [f"=> index.gmi {title}", ""]
+            body = resolve_lines(section_to_lines(o.section.blocks), o.filename)
+            # make sure every page starts with a heading (page title in clients)
+            if not body or not body[0].startswith("#"):
+                lines += [f"# {o.title}", ""]
+            lines += body
+            if opts.nav:
+                lines += [""]
+                if n > 0:
+                    p = sections[n - 1]
+                    lines.append(f"=> {link_quote(p.filename)} ← {p.title}")
+                lines.append("=> index.gmi ↑ Contents")
+                if n + 1 < len(sections):
+                    q = sections[n + 1]
+                    lines.append(f"=> {link_quote(q.filename)} → {q.title}")
+            (out / o.filename).write_text("\n".join(lines).rstrip() + "\n")
+            written.append(o.filename)
+
+    # 6. Assets
+    for src, dst in assets.items():
+        dest = out / dst
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with book.zf.open(src) as fi, open(dest, "wb") as fo:
+            shutil.copyfileobj(fi, fo)
+        written.append(dst)
+    return written
