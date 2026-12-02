@@ -47,7 +47,9 @@ CH1 = """<?xml version="1.0" encoding="utf-8"?>
 <pre>code
 ```
   indented</pre>
-<p><img src="../images/a%20picture.png" alt="A picture"/></p>
+<p><img src="../images/a%20picture.png" alt="A fine picture"/></p>
+<p>Again:</p><div><img src="../images/a%20picture.png" alt="a picture"/></div><div><img src="../images/a%20picture.png" alt="a picture"/></div>
+<p>Art by <a href="https://example.com/u35">U35</a>, note<a href="notes.xhtml#n1">*</a>.</p>
 <p><img src="../images/missing.png" alt="W"/>hen it began.</p>
 <h3 id="s2">Part two</h3>
 <p>See <a href="ch2.xhtml#end">the end</a> and <a href="https://example.com/">a site</a>.</p>
@@ -109,7 +111,7 @@ def test_chapter_one(book):
     assert "* apple\n* pear\n* nested" in p
     assert "* 3. three\n* 4. four" in p
     assert "```\ncode\n ```\n  indented\n```" in p
-    assert "=> assets/images/a%20picture.png [Image: A picture]" in p
+    assert "=> assets/images/a%20picture.png [Image: A fine picture]" in p
     assert "When it began." in p
     assert "Part two" not in p  # split off at the TOC anchor
     assert "=> 02-one-part-two.gmi → One, part two" in p
@@ -157,3 +159,11 @@ def test_near_empty_pages_are_merged(tmp_path):
     assert names == ["01-one.gmi", "02-one-part-two.gmi", "03-two.gmi", "index.gmi"]
     assert "# Notes" in (out / "03-two.gmi").read_text()
     assert "=> 03-two.gmi Notes" in (out / "index.gmi").read_text()
+
+
+def test_link_labels_and_images(book):
+    out, _ = book
+    p = page(out, "01-")
+    assert p.count("=> assets/images/a%20picture.png [Image]\n") == 1  # duplicate dropped, filename alt hidden
+    assert "=> https://example.com/u35 U35\n" in p
+    assert "note*.\n=> https://example.com/u35 U35\n=> 04-notes.gmi [*]\n" in p

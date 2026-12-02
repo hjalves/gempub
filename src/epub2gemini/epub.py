@@ -148,6 +148,8 @@ def open_epub(path: str) -> Book:
             idref = ref.get("idref")
             if idref in book.manifest:
                 p, mt = book.manifest[idref]
+                if p == nav_path and ref.get("linear") == "no":
+                    continue  # the EPUB 3 nav page: the capsule index already has the contents
                 if "html" in mt or p.endswith((".xhtml", ".html", ".htm")):
                     book.spine.append(p)
     if ncx_path is None:

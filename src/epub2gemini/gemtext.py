@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from typing import Callable
+from urllib.parse import unquote
 
 from .html import Node
 
@@ -15,7 +16,8 @@ BLOCK = {"p", "div", "section", "article", "aside", "header", "footer", "main", 
 HEADINGS = {"h1": 1, "h2": 2, "h3": 3, "h4": 3, "h5": 3, "h6": 3}
 WS = re.compile(r"[ \t\n\r\f\v]+")
 GEM_MARKERS = ("=>", "```", "#", "* ", ">")
-NOTEREF_RE = re.compile(r"^\W*[\w*†‡§]{1,4}\W*$")
+# a footnote marker: 1, 12, *, †, a, iv ...
+NOTEREF_RE = re.compile(r"^\W*(\d{1,3}|[*†‡§]{1,3}|[a-z]|[ivxl]{1,5})\W*$")
 
 
 @dataclass
@@ -83,8 +85,12 @@ class Renderer:
         return self.sections[-1]
 
     def add(self, kind: str, lines: list[str]):
-        if lines:
-            self.sec.blocks.append(Block(kind, lines))
+        if not lines:
+            return
+        blocks = self.sec.blocks
+        if kind == "link" and blocks and blocks[-1].kind == "link" and blocks[-1].lines == lines:
+            return  # the same image/link twice in a row (e.g. an SVG cover and its fallback)
+        blocks.append(Block(kind, lines))
 
     def flush(self, kind: str = "text"):
         text = "".join(self.buf)
@@ -222,6 +228,9 @@ class Renderer:
                 target = self.ctx.asset(src)
                 if target:
                     alt = WS.sub(" ", n.attrs.get("alt") or n.attrs.get("title") or "").strip()
+                    stem = unquote(src).rsplit("/", 1)[-1].rsplit(".", 1)[0]
+                    if alt.lower() in (stem.lower(), "image", "img", "cover"):
+                        alt = ""  # a filename or placeholder is not a caption
                     self.links.append((target, f"[Image: {alt}]" if alt else "[Image]"))
         elif tag == "a":
             self.anchor(n)
@@ -315,6 +324,8 @@ def section_to_lines(blocks: list[Block], shift_headings: bool = True) -> list[s
     out: list[str] = []
     prev: Block | None = None
     for b in blocks:
+        if prev is not None and b.kind == "link" and prev.kind == "link" and b.lines == prev.lines:
+            continue  # the same image/link twice in a row (cover page + title page, SVG + fallback)
         if prev is not None:
             tight = (b.kind == "link" and prev.kind != "heading") or (
                 b.kind == "li" and prev.kind == "li"
