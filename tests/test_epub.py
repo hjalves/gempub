@@ -350,3 +350,47 @@ def test_cli_convert(tmp_path):
     assert (capsule / "index.gmi").exists()
     assert "not empty" in run(src, "--capsule", capsule)
     assert sorted(p.name for p in tmp_path.iterdir()) == ["b.epub", "b.gpub", "capsule"]
+
+
+def test_chapters_missing_from_the_toc(tmp_path):
+    """A Gutenberg book: chapters aren't headings, so its TOC lacks them, and the contents page
+    links to page numbers, which are at the end of the file before."""
+    def anchor(n):
+        return f'<p><a id="Page_{n}"></a></p>'
+
+    def row(n, title, file):
+        return f'<tr><td>{title}</td><td><a href="{file}#Page_{n}">{n}</a></td></tr>'
+
+    def edit(files):
+        rows = row(1, "I. Down", "ch1.xhtml") + row(9, "II. Pool", "a.xhtml") + row(20, "III. Race", "b.xhtml")
+        prose = "<p>" + "Some words of prose. " * 20 + "</p>"
+        files["OEBPS/text/ch1.xhtml"] = f"<html><body><h2>Contents</h2><table>{rows}</table>{anchor(1)}</body></html>"
+        for name, text in {"a": f"CHAPTER I{prose}{anchor(9)}", "b": f"CHAPTER II{prose}{anchor(20)}",
+                           "c": f"CHAPTER III{prose}", "d": f"<p>Chapter III goes on.</p>{prose}"}.items():
+            files[f"OEBPS/text/{name}.xhtml"] = f"<html><body>{text}</body></html>"
+        opf = files["OEBPS/content.opf"]
+        for name in "abcd":
+            opf = opf.replace("</manifest>", f'<item id="{name}" href="text/{name}.xhtml" '
+                              'media-type="application/xhtml+xml"/></manifest>')
+        files["OEBPS/content.opf"] = opf.replace('<itemref idref="c2"/>', "".join(f'<itemref idref="{n}"/>' for n in "abcd"))
+        files["OEBPS/nav.xhtml"] = files["OEBPS/nav.xhtml"].replace("#s2", "").replace("One, part two", "One")
+
+    book, text = to_gpub(tmp_path, edit)
+    assert [p.title for p in book.pages] == ["One", "I. Down", "II. Pool", "III. Race", "Notes"]
+    assert "=> 02-i-down.gmi I. Down\n=> 03-ii-pool.gmi II. Pool\n=> 04-iii-race.gmi III. Race" in text["01-one.gmi"]
+    assert "Chapter III goes on." in text["04-iii-race.gmi"]  # not linked to: still joined
+
+
+@pytest.mark.parametrize("html, expected", [
+    ('<div><img alt="A" src="a.png"/></div><div>LICE was tired</div>', "ALICE was tired"),
+    ('<div><img alt="&quot;C" src="a.png"/></div> <div>URIOUSER!"</div>', '"CURIOUSER!"'),
+    ('<p><img alt="W" src="a.png"/>hen</p>', "When"),
+    ('<p><img alt="A" src="a.png"/> cat</p>', "A cat"),
+    ('<div><img alt="A" src="a.png"/></div><h2>Next</h2>', "A\n\n# Next"),
+    ('<p>End<img alt="A" src="a.png"/></p><p>Next</p>', "EndA\n\nNext"),
+])
+def test_drop_caps(html, expected):
+    from gempub.epub.html import parse_html
+    from gempub.epub.render import Context, Renderer, section_to_lines
+    sections = Renderer(Context(link=lambda h: h, asset=lambda h: h)).render(parse_html(html))
+    assert "\n".join(section_to_lines(sections[0].blocks)) == expected

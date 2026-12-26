@@ -53,7 +53,8 @@ Converts an EPUB (2 or 3), except copy-protected ones.
 - **Pages** follow the book's table of contents (EPUB 3 nav, or the EPUB 2 NCX):
   each entry starts a page, even mid-file. EPUB files that no entry points at and that
   start without a heading are joined to the page before (Project Gutenberg splits long
-  chapters across files). Pages with almost no prose (cover, title page, a "Part One"
+  chapters across files), unless a contents page in the book links to them: those are
+  chapters that the table of contents lacks. Pages with almost no prose (cover, title page, a "Part One"
   heading) are merged into the next page.
 - **The index** links to every page exactly once, in reading order, and to nothing
   else. Pages the EPUB's contents leave out are added where they belong; entries that

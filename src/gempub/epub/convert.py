@@ -39,6 +39,7 @@ class OutSection:
     from_toc: bool = False
     extra_docs: list[str] = field(default_factory=list)  # docs joined onto this section
     ids: list[tuple[str, str]] = field(default_factory=list)  # (doc, element id) on this page
+    starts: list[tuple[str, str]] = field(default_factory=list)  # those that mark its start
 
 
 def slugify(text: str, maxlen: int = 40) -> str:
@@ -49,6 +50,30 @@ def slugify(text: str, maxlen: int = 40) -> str:
 
 def link_quote(path: str) -> str:
     return quote(path, safe="/-_.~")
+
+
+def _linked_starts(sections: list[OutSection]) -> dict[str, str]:
+    """Files that a contents page links to the start of, with the link's label.
+
+    A contents page is one that links to the start of at least three files: a link here or
+    there is just a reference, like one to a page number.
+    """
+    out: dict[str, str] = {}
+    starts = {key: o.doc for o in sections if o.section.anchor is None for key in [(o.doc, ""), *o.starts]}
+    for o in sections:
+        found: dict[str, str] = {}
+        for block in o.section.blocks:
+            for line in block.lines if block.kind == "link" else ():
+                if m := PH.search(line):
+                    path, _, frag = m.group(1).partition("#")
+                    label = line[m.end():].strip()
+                    doc = starts.get((path, frag), o.doc)
+                    if doc != o.doc and re.search(r"[^\W\d_]", label):
+                        found.setdefault(doc, label)
+        if len(found) >= 3:
+            for path, label in found.items():
+                out.setdefault(path, label)
+    return out
 
 
 def gempub_contents(book: Book, sections: list[OutSection], target_of, split: bool) -> list[str]:
@@ -182,7 +207,15 @@ def _convert(book: Book, opts: Options, gempub: bool) -> tuple[dict[str, bytes],
         ctx = Context(link=link, asset=asset, split_ids=split_ids.get(doc, set()),
                       links_mode="after" if opts.links else "none")
         for s in Renderer(ctx).render(root):
-            sections.append(OutSection(doc, s, ids=[(doc, i) for i in s.ids]))
+            sections.append(OutSection(doc, s, ids=[(doc, i) for i in s.ids],
+                                       starts=[(doc, i) for i in s.start_ids]))
+
+    # An anchor after the last text of a section, like a page number, marks the start of the next
+    for o, after in zip(sections, sections[1:]):
+        moved = [i for i in o.section.end_ids if i not in o.section.start_ids]
+        o.ids = [(d, i) for d, i in o.ids if i not in moved]
+        after.ids[:0] = [(o.doc, i) for i in moved]
+        after.starts += [(o.doc, i) for i in moved]
 
     # TOC labels by (doc, anchor)
     toc_label: dict[tuple[str, str | None], str] = {}
@@ -218,12 +251,17 @@ def _convert(book: Book, opts: Options, gempub: bool) -> tuple[dict[str, bytes],
 
     # 2a. With a TOC, an EPUB file that no TOC entry points at, and that has no heading, is
     # usually a chapter continued in the next file (Gutenberg splits long chapters): join it
-    # to the page before.
+    # to the page before. But if the book's own contents page links to its start, it is a
+    # chapter that the TOC lacks, because its title isn't marked up as a heading.
     if opts.split and not opts.single and book.toc:
+        linked = _linked_starts(sections)
+        for o in sections:
+            if not o.from_toc and not o.section.heading and o.doc in linked:
+                o.title = linked[o.doc]
         joined: list[OutSection] = []
         for o in sections:
             if (joined and o.section.anchor is None and not o.from_toc
-                    and not o.section.heading):
+                    and not o.section.heading and o.doc not in linked):
                 prev = joined[-1]
                 prev.section.blocks.extend(o.section.blocks)
                 prev.ids.extend(o.ids)

@@ -16,6 +16,8 @@ BLOCK = {"p", "div", "section", "article", "aside", "header", "footer", "main", 
 HEADINGS = {"h1": 1, "h2": 2, "h3": 3, "h4": 3, "h5": 3, "h6": 3}
 WS = re.compile(r"[ \t\n\r\f\v]+")
 GEM_MARKERS = ("=>", "```", "#", "* ", ">")
+QUOTES = "\"'“‘„«"
+DROP_CAP = re.compile(rf"[{QUOTES}]?[^\W\d_]{{1,2}}")  # alt text of an initial drawn as an image
 # a footnote marker: 1, 12, *, †, a, iv ...
 NOTEREF_RE = re.compile(r"^\W*(\d{1,3}|[*†‡§]{1,3}|[a-z]|[ivxl]{1,5})\W*$")
 
@@ -32,6 +34,8 @@ class Section:
     blocks: list[Block] = field(default_factory=list)
     heading: str | None = None
     ids: list[str] = field(default_factory=list)
+    start_ids: list[str] = field(default_factory=list)  # those before the first text
+    end_ids: list[str] = field(default_factory=list)  # those after the last text
 
     def has_content(self) -> bool:
         return any(b.kind != "rule" for b in self.blocks)
@@ -78,6 +82,7 @@ class Renderer:
         self.lists: list[list] = []  # stack of [kind, counter]
         self.bullet: str | None = None
         self.pre = 0
+        self.initial = ""  # a drop cap that is still to be joined to its word
 
     # -- output helpers -------------------------------------------------
     @property
@@ -92,8 +97,15 @@ class Renderer:
             return  # the same image/link twice in a row (e.g. an SVG cover and its fallback)
         blocks.append(Block(kind, lines))
 
-    def flush(self, kind: str = "text"):
+    def flush(self, kind: str = "text", final: bool = False):
         text = "".join(self.buf)
+        if self.initial:
+            if text.strip() == self.initial and not final:
+                self.buf = [self.initial]  # in a block of its own: the word goes on in the next one
+                return []
+            if self.buf[0] == self.initial and text[len(self.initial):].lstrip()[:1].isupper():
+                text = self.initial + text[len(self.initial):].lstrip()
+            self.initial = ""
         self.buf = []
         raw = [WS.sub(" ", ln).strip() for ln in text.split("\n")]
         # keep a single blank line where <br/><br/> separated lines (stanzas, letters)
@@ -139,20 +151,25 @@ class Renderer:
     # -- walking --------------------------------------------------------
     def render(self, root: Node) -> list[Section]:
         self.walk(root)
-        self.flush()
+        self.flush(final=True)
         return self.sections
 
     def maybe_split(self, node: Node):
         ident = node.attrs.get("id") or (node.attrs.get("name") if node.tag == "a" else None)
         if ident and ident in self.ctx.split_ids:
-            self.flush()
+            self.flush(final=True)
             self.sections.append(Section(ident))
         if ident:
             self.sec.ids.append(ident)
+            if not self.sec.blocks and not "".join(self.buf).strip():
+                self.sec.start_ids.append(ident)
+            self.sec.end_ids.append(ident)
 
     def walk(self, node: Node):
         for child in node.children:
             if isinstance(child, str):
+                if child.strip():
+                    self.sec.end_ids = []
                 if self.pre:
                     self.buf.append(child)
                 else:
@@ -169,7 +186,7 @@ class Renderer:
             return
 
         if tag in HEADINGS:
-            self.flush()
+            self.flush(final=True)
             self.walk(n)
             lines = self.flush_heading(HEADINGS[tag])
             if lines and self.sec.heading is None:
@@ -177,7 +194,7 @@ class Renderer:
         elif tag == "br":
             self.buf.append("\n")
         elif tag == "hr":
-            self.flush()
+            self.flush(final=True)
             self.add("rule", ["· · ·"])
         elif tag == "blockquote":
             self.flush()
@@ -219,11 +236,15 @@ class Renderer:
             self.flush()
             self.table(n)
         elif tag in ("img", "image"):
+            self.sec.end_ids = []
             src = n.attrs.get("src") or n.attrs.get("xlink:href") or n.attrs.get("href")
             alt0 = (n.attrs.get("alt") or "").strip()
-            if len(alt0) <= 2 and alt0.isalpha():
+            if DROP_CAP.fullmatch(alt0):
                 # a drop-cap initial drawn as an image: keep the letter, skip the picture
                 self.buf.append(alt0)
+                if len(alt0.strip(QUOTES)) == 1 and not "".join(self.buf[:-1]).strip():
+                    self.buf = [alt0]
+                    self.initial = alt0
             elif src:
                 target = self.ctx.asset(src)
                 if target:
@@ -297,6 +318,8 @@ class Renderer:
                 if out:
                     self.emit_table(out)
                     out = []
+                if len(cells) > 1 and cells[-1].isdigit() and any(cells[:-1]):
+                    cells.pop()  # the page number in the printed book
                 label = " ".join(c for c in cells if c) or links[0][1]
                 self.add("link", [f"=> {links[0][0]} {label}"])
                 continue
