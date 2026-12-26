@@ -14,8 +14,8 @@ gempub check book.gpub        # check it against the spec
 gempub info book.gpub         # metadata and contents
 ```
 
-It isn't on PyPI yet: install it with
-`uv tool install git+https://github.com/hjalves/gempub`, or run `uv run gempub` in a clone. This is an independent implementation, not part of the Gempub project.
+Install it with `uv tool install gempub` or `pipx install gempub`; from a clone, run
+`uv run gempub`. This is an independent implementation, not part of the Gempub project.
 
 ## `gempub pack`
 
