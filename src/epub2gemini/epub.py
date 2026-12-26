@@ -53,12 +53,15 @@ class Book:
     authors: list[str] = field(default_factory=list)
     language: str = ""
     date: str = ""
+    modified: str = ""
+    rights: str = ""
     publisher: str = ""
     description: str = ""
     manifest: dict[str, tuple[str, str]] = field(default_factory=dict)  # id -> (path, media-type)
     spine: list[str] = field(default_factory=list)  # paths
     toc: list[TocEntry] = field(default_factory=list)
     cover: str | None = None  # path of cover image
+    nav_path: str | None = None  # the EPUB 3 contents page
 
     def read(self, path: str) -> bytes:
         return self.zf.read(path)
@@ -104,13 +107,21 @@ def open_epub(path: str) -> Book:
             name = _local(el.tag)
             text = (el.text or "").strip()
             if name == "title" and not book.title:
-                book.title = text
+                book.title = " ".join(text.split())
             elif name == "creator" and text:
                 book.authors.append(text)
             elif name == "language" and not book.language:
                 book.language = text
-            elif name == "date" and not book.date:
-                book.date = text
+            elif name == "date":
+                event = _attr(el, "event")  # EPUB 2: publication, modification, creation...
+                if event == "modification":
+                    book.modified = book.modified or text
+                elif not book.date or event == "publication":
+                    book.date = text
+            elif name == "rights" and not book.rights:
+                book.rights = text
+            elif name == "meta" and el.get("property") == "dcterms:modified":
+                book.modified = text
             elif name == "publisher" and not book.publisher:
                 book.publisher = text
             elif name == "description" and not book.description:
@@ -129,7 +140,7 @@ def open_epub(path: str) -> Book:
         book.manifest[item.get("id")] = (p, item.get("media-type", ""))
         props = (item.get("properties") or "").split()
         if "nav" in props:
-            nav_path = p
+            nav_path = book.nav_path = p
         if "cover-image" in props:
             book.cover = p
     if book.cover is None and cover_id in book.manifest:

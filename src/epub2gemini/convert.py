@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.parse import quote, urlparse
 
 from .epub import Book, decode, open_epub, resolve
+from .gempub import IMAGE_EXTS, metadata_text, to_png_or_jpeg
 from .gemtext import Context, Renderer, Section, section_to_lines
 from .html import parse_html
 
@@ -25,6 +26,7 @@ class Options:
     links: bool = True  # emit link lines for links inside the text
     nav: bool = True  # prev/next/contents links on each page
     min_chars: int = 200  # pages with less prose than this are merged into the next one
+    gempub: bool = False  # follow the Gempub spec (see gempub.py): metadata.txt, index as reading order
 
 
 @dataclass
@@ -48,6 +50,34 @@ def link_quote(path: str) -> str:
     return quote(path, safe="/-_.~")
 
 
+def gempub_contents(book: Book, sections: list[OutSection], target_of, split: bool) -> list[str]:
+    """Index lines for a Gempub: its links are the reading order, so each page is linked once,
+    and pages the EPUB's contents leave out are added after the page they follow."""
+    entries: list[tuple[str, str]] = []  # (page filename, line)
+    linked: dict[str, int] = {}  # page filename -> index in entries of its link
+    for e in book.toc:
+        t = target_of(e.path, e.fragment)
+        if t is None:
+            continue
+        name, label = t.filename, "· " * e.depth + e.label
+        if name not in linked:
+            linked[name] = len(entries)
+            entries.append((name, f"=> {link_quote(name)} {label}"))
+        elif not split:
+            entries.append((name, f"* {label}"))  # sections of a page: named, not linked
+        elif entries[linked[name]][1].split(" ", 2)[2].lstrip("· ") != e.label:
+            # a page merged from several, like "Part One" and "Chapter 1"
+            i = linked[name]
+            entries[i] = (name, f"{entries[i][1]} / {e.label}")
+    prev = None
+    for o in sections:
+        if o.filename not in linked:
+            at = max((i + 1 for i, (name, _) in enumerate(entries) if name == prev), default=0)
+            entries.insert(at, (o.filename, f"=> {link_quote(o.filename)} {o.title}"))
+        prev = o.filename
+    return [line for _, line in entries]
+
+
 def convert(epub_path: str, out_dir: str, opts: Options | None = None) -> list[str]:
     opts = opts or Options()
     book = open_epub(epub_path)
@@ -55,6 +85,10 @@ def convert(epub_path: str, out_dir: str, opts: Options | None = None) -> list[s
     out.mkdir(parents=True, exist_ok=True)
     opf_dir = posixpath.dirname(book.opf_path)
     assets: dict[str, str] = {}  # zip path -> output relative path
+    converted: dict[str, bytes] = {}  # zip path -> image data that replaces the original
+    if opts.gempub and len(book.spine) > 1:
+        # the index is the contents page
+        book.spine = [p for p in book.spine if p != book.nav_path]
     spine_set = set(book.spine)
 
     def asset_target(path: str) -> str | None:
@@ -64,6 +98,10 @@ def convert(epub_path: str, out_dir: str, opts: Options | None = None) -> list[s
             rel = posixpath.relpath(path, opf_dir) if opf_dir else path
             if rel.startswith(".."):
                 rel = path
+            rel = "/".join(p for p in rel.split("/") if p != "..")  # never outside out_dir
+            mt = book.media_type(path)
+            if opts.gempub and (mt.startswith("image/") or posixpath.splitext(rel)[1].lower() in IMAGE_EXTS):
+                rel, converted[path] = to_png_or_jpeg(rel, mt, book.read(path))
             assets[path] = "assets/" + rel
         return link_quote(assets[path])
 
@@ -86,7 +124,7 @@ def convert(epub_path: str, out_dir: str, opts: Options | None = None) -> list[s
             if scheme:
                 return href if opts.links or scheme not in ("http", "https") else None
             path, frag = resolve(doc, href)
-            if path in spine_set:
+            if path in spine_set or (opts.gempub and path == book.nav_path):
                 return f"\x00L{path}#{frag}\x00"
             return asset_target(path)
 
@@ -196,13 +234,18 @@ def convert(epub_path: str, out_dir: str, opts: Options | None = None) -> list[s
                 m = PH.search(ln)
                 path, _, frag = m.group(1).partition("#")
                 t = target_of(path, frag)
-                if t is None or t.filename == here:
+                name = t.filename if t else "index.gmi" if path == book.nav_path else here
+                if name == here:
                     continue  # link into the same page (or nowhere): useless in gemtext
-                ln = PH.sub(link_quote(t.filename), ln)
+                ln = PH.sub(link_quote(name), ln)
+            elif cover and ln == f"=> {cover} [Image]":
+                ln = f"=> {cover} [Cover image]"
             res.append(ln)
         return res
 
     title = book.title or Path(epub_path).stem
+    # Gempub has the cover in metadata.txt: a link in the index would make it the first chapter
+    cover = asset_target(book.cover) if opts.gempub and book.cover else None
     written: list[str] = []
 
     # 4. Index page
@@ -214,7 +257,7 @@ def convert(epub_path: str, out_dir: str, opts: Options | None = None) -> list[s
         for para in re.split(r"\n\s*\n", book.description.strip()):
             idx.append(re.sub(r"\s+", " ", para).strip())
             idx.append("")
-    if book.cover and opts.images:
+    if book.cover and opts.images and not opts.gempub:
         t = asset_target(book.cover)
         if t:
             idx.append(f"=> {t} [Cover image]")
@@ -230,7 +273,10 @@ def convert(epub_path: str, out_dir: str, opts: Options | None = None) -> list[s
         idx.append("## Contents")
         idx.append("")
         listed = set()
-        if book.toc:
+        if opts.gempub:
+            idx += gempub_contents(book, sections, target_of, opts.split)
+            listed.add("index.gmi")
+        elif book.toc:
             for e in book.toc:
                 t = target_of(e.path, e.fragment)
                 if t is None:
@@ -251,7 +297,12 @@ def convert(epub_path: str, out_dir: str, opts: Options | None = None) -> list[s
         meta.append(f"Publisher: {book.publisher}")
     if meta:
         idx += [""] + meta
-    (out / "index.gmi").write_text("\n".join(idx).rstrip() + "\n")
+    if opts.gempub:
+        is_supported = cover and cover.lower().endswith((".png", ".jpg", ".jpeg"))
+        text = metadata_text(book, title, assets[book.cover] if is_supported else None)
+        (out / "metadata.txt").write_text(text, encoding="utf-8")
+        written.append("metadata.txt")
+    (out / "index.gmi").write_text("\n".join(idx).rstrip() + "\n", encoding="utf-8")
     written.append("index.gmi")
 
     # 5. Chapter pages
@@ -274,14 +325,17 @@ def convert(epub_path: str, out_dir: str, opts: Options | None = None) -> list[s
                 if n + 1 < len(sections):
                     q = sections[n + 1]
                     lines.append(f"=> {link_quote(q.filename)} → {q.title}")
-            (out / o.filename).write_text("\n".join(lines).rstrip() + "\n")
+            (out / o.filename).write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
             written.append(o.filename)
 
     # 6. Assets
     for src, dst in assets.items():
         dest = out / dst
         dest.parent.mkdir(parents=True, exist_ok=True)
-        with book.zf.open(src) as fi, open(dest, "wb") as fo:
-            shutil.copyfileobj(fi, fo)
+        if src in converted:
+            dest.write_bytes(converted[src])
+        else:
+            with book.zf.open(src) as fi, open(dest, "wb") as fo:
+                shutil.copyfileobj(fi, fo)
         written.append(dst)
     return written

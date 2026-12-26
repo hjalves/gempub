@@ -1,9 +1,14 @@
+import shutil
 import zipfile
 from pathlib import Path
+from urllib.parse import unquote
 
 import pytest
 
+from epub2gemini.cli import main
 from epub2gemini.convert import Options, convert
+from epub2gemini.epub import Book
+from epub2gemini.gempub import convert_gempub, metadata_text, to_png_or_jpeg
 
 CONTAINER = """<?xml version="1.0"?>
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
@@ -167,3 +172,143 @@ def test_link_labels_and_images(book):
     assert p.count("=> assets/images/a%20picture.png [Image]\n") == 1  # duplicate dropped, filename alt hidden
     assert "=> https://example.com/u35 U35\n" in p
     assert "note*.\n=> https://example.com/u35 U35\n=> 04-notes.gmi [*]\n" in p
+
+
+# -- Gempub -------------------------------------------------------------
+
+GIF = bytes.fromhex("47494638396101000100800000ff0000ffffff2c00000000010001000002024401003b")
+SVG = b'<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4"/></svg>'
+
+
+def make_gpub_source(path, edit=lambda files: None):
+    make_epub(path)
+    with zipfile.ZipFile(path) as z:
+        files = {n: z.read(n).decode("latin-1") if n.endswith(".png") else z.read(n).decode() for n in z.namelist()}
+    edit(files)
+    with zipfile.ZipFile(path, "w") as z:
+        for n, data in files.items():
+            z.writestr(n, data.encode("latin-1") if n.endswith(".png") else data)
+    return str(path)
+
+
+def to_gpub(tmp_path, edit=lambda files: None, **kw):
+    src = make_gpub_source(tmp_path / "b.epub", edit)
+    out = tmp_path / "b.gpub"
+    result = convert_gempub(src, str(out), Options(**{"nav": False, "min_chars": 0, **kw}))
+    z = zipfile.ZipFile(out)
+    return z, {n: z.read(n).decode() for n in z.namelist() if n.endswith((".gmi", ".txt"))}, result
+
+
+def index_links(text):
+    return [ln.split()[1] for ln in text.splitlines() if ln.startswith("=>")]
+
+
+def test_gpub(tmp_path):
+    z, text, _ = to_gpub(tmp_path)
+    assert text["metadata.txt"] == (
+        "title: Test Book\ngpubVersion: 1.0.0\nindex: index.gmi\nauthor: Ann Author\nlanguage: en\n"
+        "description: A small book.\ncover: assets/images/a picture.png\n")
+    assert "assets/images/a picture.png" in z.namelist()
+    # only the chapters, in order: a cover link would be the first "chapter"
+    assert index_links(text["index.gmi"]) == ["01-one.gmi", "02-one-part-two.gmi", "03-two.gmi", "04-notes.gmi"]
+    assert text["01-one.gmi"].startswith("# Chapter One\n")
+    assert "Contents" not in text["01-one.gmi"]  # no navigation links
+    for page in text.values():
+        for target in index_links(page):
+            assert "://" in target or unquote(target) in z.namelist()
+
+
+def test_gpub_metadata_dates(tmp_path):
+    def edit(files):
+        files["OEBPS/content.opf"] = files["OEBPS/content.opf"].replace("</metadata>", """
+            <dc:date>1937-05</dc:date><dc:rights>Line one
+            line two</dc:rights><meta property="dcterms:modified">2020-01-02T03:04:05Z</meta></metadata>""")
+    _, text, _ = to_gpub(tmp_path, edit)
+    meta = text["metadata.txt"].splitlines()
+    assert {"published: 1937", "revisionDate: 2020-01-02", "copyright: Line one line two"} <= set(meta)
+
+
+def test_gpub_full_and_unknown_dates():
+    meta = lambda d: metadata_text(Book(None, "", date=d), "T", None)
+    assert "publishDate: 1981-02-01\n" in meta("1981-02-01T00:00:00+00:00")
+    assert "ublish" not in meta("0101-01-01T00:00:00+00:00")
+    assert "ublish" not in meta("1981-13-45")
+
+
+def test_gpub_pages_missing_from_toc_are_in_reading_order(tmp_path):
+    def edit(files):
+        files["OEBPS/nav.xhtml"] = files["OEBPS/nav.xhtml"].replace('<li><a href="text/ch2.xhtml">Two</a></li>', "")
+    _, text, _ = to_gpub(tmp_path, edit)
+    assert index_links(text["index.gmi"]) == [
+        "01-one.gmi", "02-one-part-two.gmi", "03-chapter-two.gmi", "04-notes.gmi"]
+
+
+def test_gpub_links_each_page_once(tmp_path):
+    _, text, _ = to_gpub(tmp_path, min_chars=60)
+    assert "=> 03-two.gmi Two / Notes\n" in text["index.gmi"]
+    _, text, _ = to_gpub(tmp_path, split=False)
+    assert "=> 01-one.gmi One\n* · One, part two\n=> 02-two.gmi Two\n" in text["index.gmi"]
+
+
+def test_gpub_contents_page_becomes_the_index(tmp_path):
+    def edit(files):
+        files["OEBPS/content.opf"] = files["OEBPS/content.opf"].replace("<spine>", '<spine><itemref idref="nav"/>')
+        files["OEBPS/text/ch2.xhtml"] = CH2.replace("Middle.", 'Back to <a href="../nav.xhtml">contents</a>.')
+    _, text, _ = to_gpub(tmp_path, edit)
+    assert index_links(text["index.gmi"])[0] == "01-one.gmi"
+    assert "=> index.gmi contents\n" in text["03-two.gmi"]
+
+
+@pytest.mark.parametrize("name, mt, data, tool", [
+    ("a.gif", "image/gif", GIF, "magick"), ("a.svg", "image/svg+xml", SVG, "rsvg-convert")])
+def test_image_conversion(monkeypatch, name, mt, data, tool):
+    if shutil.which(tool):
+        new, png = to_png_or_jpeg(name, mt, data)
+        assert new == name + ".png" and png.startswith(b"\x89PNG")
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+    assert to_png_or_jpeg(name, mt, data) == (name, data)
+
+
+def test_image_extension_matches_content():
+    assert to_png_or_jpeg("a.png", "image/png", b"\xff\xd8\xff")[0] == "a.png.jpg"
+    assert to_png_or_jpeg("a.JPG", "image/jpeg", b"\xff\xd8\xff")[0] == "a.JPG"
+
+
+def test_gpub_warns_about_undescribed_images(tmp_path):
+    def edit(files):
+        files["OEBPS/text/ch2.xhtml"] = CH2.replace("Middle.", '<img src="../images/other.png"/>')
+        files["OEBPS/images/other.png"] = "\x89PNG other"
+    _, text, result = to_gpub(tmp_path, edit)
+    assert "=> assets/images/a%20picture.png [Cover image]" in text["01-one.gmi"]
+    assert result.warnings == ["1 image link(s) have no description in the EPUB; labelled just [Image]"]
+
+
+def test_cli_gpub(tmp_path, capsys):
+    src = str(make_epub(tmp_path / "b.epub"))
+    main(["--gpub", src])
+    assert (tmp_path / "b.gpub").exists()
+    main([src, str(tmp_path / "other.gpub")])
+    assert zipfile.is_zipfile(tmp_path / "other.gpub")
+    with pytest.raises(SystemExit):
+        main(["--gpub", src])  # exists already
+    main(["--gpub", "-f", src])
+    with pytest.raises(SystemExit):
+        main(["--gpub", "--single", "-f", src])
+    assert not list(tmp_path.glob("*.part"))
+
+
+def test_assets_stay_inside_the_output_directory(tmp_path):
+    src = make_epub(tmp_path / "b.epub")
+    with zipfile.ZipFile(src, "a") as z:
+        z.writestr("../../evil.png", b"\x89PNG")
+        z.writestr("OEBPS/text/ch3.xhtml", "")
+    book_opf = OPF.format(nav="", navref="").replace("images/a picture.png", "../../../evil.png")
+    with zipfile.ZipFile(src) as z:
+        files = {n: z.read(n) for n in z.namelist()}
+    files["OEBPS/content.opf"] = book_opf.encode()
+    with zipfile.ZipFile(src, "w") as z:
+        for n, d in files.items():
+            z.writestr(n, d)
+    out = tmp_path / "x" / "y" / "out"
+    for f in convert(str(src), str(out)):
+        assert (out / f).resolve().is_relative_to(out.resolve())
