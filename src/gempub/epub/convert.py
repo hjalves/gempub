@@ -1,19 +1,21 @@
-"""EPUB -> Gemini capsule (a directory of .gmi files plus assets)."""
+"""EPUB -> Gempub book, or Gemini capsule (a directory of .gmi files plus assets)."""
 
 from __future__ import annotations
 
+import os
 import posixpath
 import re
-import shutil
 import unicodedata
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
-from .epub import Book, decode, open_epub, resolve
-from .gempub import IMAGE_EXTS, metadata_text, to_png_or_jpeg
-from .gemtext import Context, Renderer, Section, section_to_lines
+from ..book import INDEX, Gempub, GempubError
+from ..images import IMAGE_EXTS, SUPPORTED_EXTS, extension, to_png_or_jpeg
 from .html import parse_html
+from .reader import Book, decode, open_epub, resolve
+from .render import Context, Renderer, Section, section_to_lines
 
 PH = re.compile(r"\x00L([^\x00]*)\x00")  # placeholder for an internal link: \x00L<path>#<frag>\x00
 
@@ -21,12 +23,11 @@ PH = re.compile(r"\x00L([^\x00]*)\x00")  # placeholder for an internal link: \x0
 @dataclass
 class Options:
     split: bool = True  # split files at TOC anchors
-    single: bool = False  # whole book in one index.gmi
+    single: bool = False  # whole book in one index.gmi (capsules only)
     images: bool = True
     links: bool = True  # emit link lines for links inside the text
-    nav: bool = True  # prev/next/contents links on each page
+    nav: bool | None = None  # prev/next/contents links on each page; None: only in capsules
     min_chars: int = 200  # pages with less prose than this are merged into the next one
-    gempub: bool = False  # follow the Gempub spec (see gempub.py): metadata.txt, index as reading order
 
 
 @dataclass
@@ -78,15 +79,61 @@ def gempub_contents(book: Book, sections: list[OutSection], target_of, split: bo
     return [line for _, line in entries]
 
 
-def convert(epub_path: str, out_dir: str, opts: Options | None = None) -> list[str]:
+def convert_epub(epub_path: str | os.PathLike, opts: Options | None = None) -> Gempub:
+    """Convert an EPUB file to a Gempub book."""
     opts = opts or Options()
-    book = open_epub(epub_path)
-    out = Path(out_dir)
-    out.mkdir(parents=True, exist_ok=True)
+    if opts.single:
+        raise GempubError("A Gempub can't be a single page: its index is a table of contents.")
+    with open_epub(epub_path) as epub:
+        files, cover = _convert(epub, opts, gempub=True)
+        book = Gempub(epub.title, author=", ".join(epub.authors), description=epub.description,
+                      copyright=epub.rights, revisionDate=_full_date(epub.modified))
+        if epub.language.lower() != "und":
+            book.metadata["language"] = epub.language.replace("_", "-")
+        if full := _full_date(epub.date):
+            book.metadata["publishDate"] = full
+        elif m := re.match(r"(\d{4})(?:-\d\d)?$", epub.date):
+            book.metadata["published"] = m.group(1)
+        if cover and extension(cover) in SUPPORTED_EXTS:
+            book.metadata["cover"] = cover
+    book.metadata = {k: v for k, v in book.metadata.items() if v}
+    for path, data in files.items():
+        book.add_file(path, data)
+    return book
+
+
+def epub_to_capsule(epub_path: str | os.PathLike, out_dir: str | os.PathLike,
+                    opts: Options | None = None) -> list[str]:
+    """Convert an EPUB file to a Gemini capsule in `out_dir`. Returns the files written."""
+    with open_epub(epub_path) as epub:
+        files, _ = _convert(epub, opts or Options(), gempub=False)
+    for path, data in files.items():
+        dest = Path(out_dir) / path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+    return list(files)
+
+
+def _full_date(text: str) -> str:
+    try:
+        d = date.fromisoformat(text[:10]) if re.match(r"\d{4}-\d\d-\d\d", text) else None
+    except ValueError:
+        return ""
+    # Calibre writes 0101-01-01 for "unknown"
+    return d.isoformat() if d and d.year != 101 else ""
+
+
+def _page_bytes(lines: list[str]) -> bytes:
+    return ("\n".join(lines).rstrip() + "\n").encode("utf-8")
+
+
+def _convert(book: Book, opts: Options, gempub: bool) -> tuple[dict[str, bytes], str | None]:
+    """The files of the converted book, and the path of its cover."""
+    nav = not gempub if opts.nav is None else opts.nav
     opf_dir = posixpath.dirname(book.opf_path)
     assets: dict[str, str] = {}  # zip path -> output relative path
     converted: dict[str, bytes] = {}  # zip path -> image data that replaces the original
-    if opts.gempub and len(book.spine) > 1:
+    if gempub and len(book.spine) > 1:
         # the index is the contents page
         book.spine = [p for p in book.spine if p != book.nav_path]
     spine_set = set(book.spine)
@@ -100,7 +147,7 @@ def convert(epub_path: str, out_dir: str, opts: Options | None = None) -> list[s
                 rel = path
             rel = "/".join(p for p in rel.split("/") if p != "..")  # never outside out_dir
             mt = book.media_type(path)
-            if opts.gempub and (mt.startswith("image/") or posixpath.splitext(rel)[1].lower() in IMAGE_EXTS):
+            if gempub and (mt.startswith("image/") or posixpath.splitext(rel)[1].lower() in IMAGE_EXTS):
                 rel, converted[path] = to_png_or_jpeg(rel, mt, book.read(path))
             assets[path] = "assets/" + rel
         return link_quote(assets[path])
@@ -124,7 +171,7 @@ def convert(epub_path: str, out_dir: str, opts: Options | None = None) -> list[s
             if scheme:
                 return href if opts.links or scheme not in ("http", "https") else None
             path, frag = resolve(doc, href)
-            if path in spine_set or (opts.gempub and path == book.nav_path):
+            if path in spine_set or (gempub and path == book.nav_path):
                 return f"\x00L{path}#{frag}\x00"
             return asset_target(path)
 
@@ -243,10 +290,10 @@ def convert(epub_path: str, out_dir: str, opts: Options | None = None) -> list[s
             res.append(ln)
         return res
 
-    title = book.title or Path(epub_path).stem
+    title = book.title
     # Gempub has the cover in metadata.txt: a link in the index would make it the first chapter
-    cover = asset_target(book.cover) if opts.gempub and book.cover else None
-    written: list[str] = []
+    cover = asset_target(book.cover) if gempub and book.cover else None
+    files: dict[str, bytes] = {}
 
     # 4. Index page
     idx: list[str] = [f"# {title}", ""]
@@ -257,7 +304,7 @@ def convert(epub_path: str, out_dir: str, opts: Options | None = None) -> list[s
         for para in re.split(r"\n\s*\n", book.description.strip()):
             idx.append(re.sub(r"\s+", " ", para).strip())
             idx.append("")
-    if book.cover and opts.images and not opts.gempub:
+    if book.cover and opts.images and not gempub:
         t = asset_target(book.cover)
         if t:
             idx.append(f"=> {t} [Cover image]")
@@ -273,7 +320,7 @@ def convert(epub_path: str, out_dir: str, opts: Options | None = None) -> list[s
         idx.append("## Contents")
         idx.append("")
         listed = set()
-        if opts.gempub:
+        if gempub:
             idx += gempub_contents(book, sections, target_of, opts.split)
             listed.add("index.gmi")
         elif book.toc:
@@ -297,26 +344,20 @@ def convert(epub_path: str, out_dir: str, opts: Options | None = None) -> list[s
         meta.append(f"Publisher: {book.publisher}")
     if meta:
         idx += [""] + meta
-    if opts.gempub:
-        is_supported = cover and cover.lower().endswith((".png", ".jpg", ".jpeg"))
-        text = metadata_text(book, title, assets[book.cover] if is_supported else None)
-        (out / "metadata.txt").write_text(text, encoding="utf-8")
-        written.append("metadata.txt")
-    (out / "index.gmi").write_text("\n".join(idx).rstrip() + "\n", encoding="utf-8")
-    written.append("index.gmi")
+    files[INDEX] = _page_bytes(idx)
 
     # 5. Chapter pages
     if not opts.single:
         for n, o in enumerate(sections):
             lines: list[str] = []
-            if opts.nav:
+            if nav:
                 lines += [f"=> index.gmi {title}", ""]
             body = resolve_lines(section_to_lines(o.section.blocks), o.filename)
             # make sure every page starts with a heading (page title in clients)
             if not body or not body[0].startswith("#"):
                 lines += [f"# {o.title}", ""]
             lines += body
-            if opts.nav:
+            if nav:
                 lines += [""]
                 if n > 0:
                     p = sections[n - 1]
@@ -325,17 +366,9 @@ def convert(epub_path: str, out_dir: str, opts: Options | None = None) -> list[s
                 if n + 1 < len(sections):
                     q = sections[n + 1]
                     lines.append(f"=> {link_quote(q.filename)} → {q.title}")
-            (out / o.filename).write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
-            written.append(o.filename)
+            files[o.filename] = _page_bytes(lines)
 
     # 6. Assets
     for src, dst in assets.items():
-        dest = out / dst
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if src in converted:
-            dest.write_bytes(converted[src])
-        else:
-            with book.zf.open(src) as fi, open(dest, "wb") as fo:
-                shutil.copyfileobj(fi, fo)
-        written.append(dst)
-    return written
+        files[dst] = converted[src] if src in converted else book.read(src)
+    return files, assets.get(book.cover) if book.cover else None

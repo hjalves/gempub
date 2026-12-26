@@ -1,14 +1,13 @@
+import io
 import shutil
 import zipfile
 from pathlib import Path
-from urllib.parse import unquote
 
 import pytest
 
-from epub2gemini.cli import main
-from epub2gemini.convert import Options, convert
-from epub2gemini.epub import Book
-from epub2gemini.gempub import convert_gempub, metadata_text, to_png_or_jpeg
+from gempub import Gempub, GempubError, Options, check, convert_epub, epub_to_capsule
+from gempub.epub.convert import _full_date
+from gempub.images import to_png_or_jpeg
 
 CONTAINER = """<?xml version="1.0"?>
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
@@ -87,17 +86,17 @@ def make_epub(path: Path, with_nav=True):
 @pytest.fixture
 def book(tmp_path):
     out = tmp_path / "out"
-    files = convert(str(make_epub(tmp_path / "b.epub")), str(out), Options(min_chars=0))
+    files = epub_to_capsule(str(make_epub(tmp_path / "b.epub")), str(out), Options(min_chars=0))
     return out, files
 
 
 def page(out, prefix):
-    return next(out.glob(prefix + "*.gmi")).read_text()
+    return next(out.glob(prefix + "*.gmi")).read_text("utf-8")
 
 
 def test_index(book):
     out, files = book
-    idx = (out / "index.gmi").read_text()
+    idx = (out / "index.gmi").read_text("utf-8")
     assert idx.startswith("# Test Book\n\nby Ann Author\n\nA small book.\n")
     assert "=> assets/images/a%20picture.png [Cover image]" in idx
     assert "=> 01-one.gmi One" in idx
@@ -141,29 +140,29 @@ def test_chapter_two_and_notes(book):
 
 def test_no_toc_lists_all_pages(tmp_path):
     out = tmp_path / "out"
-    convert(str(make_epub(tmp_path / "b.epub", with_nav=False)), str(out), Options(min_chars=0))
-    idx = (out / "index.gmi").read_text()
+    epub_to_capsule(str(make_epub(tmp_path / "b.epub", with_nav=False)), str(out), Options(min_chars=0))
+    idx = (out / "index.gmi").read_text("utf-8")
     assert "=> 01-chapter-one.gmi Chapter One" in idx
     assert "=> 02-chapter-two.gmi Chapter Two" in idx
 
 
 def test_single(tmp_path):
     out = tmp_path / "out"
-    files = convert(str(make_epub(tmp_path / "b.epub")), str(out), Options(single=True, min_chars=0))
+    files = epub_to_capsule(str(make_epub(tmp_path / "b.epub")), str(out), Options(single=True, min_chars=0))
     assert [f for f in files if f.endswith(".gmi")] == ["index.gmi"]
-    idx = (out / "index.gmi").read_text()
+    idx = (out / "index.gmi").read_text("utf-8")
     assert "Part two" in idx and "The note text." in idx
     assert ".gmi" not in idx  # internal links all point inside the page: dropped
 
 
 def test_near_empty_pages_are_merged(tmp_path):
     out = tmp_path / "out"
-    convert(str(make_epub(tmp_path / "b.epub")), str(out), Options(min_chars=60))
+    epub_to_capsule(str(make_epub(tmp_path / "b.epub")), str(out), Options(min_chars=60))
     names = sorted(p.name for p in out.glob("*.gmi"))
     # "Two" (~40 chars of prose) is merged into "Notes"; the TOC link follows it
     assert names == ["01-one.gmi", "02-one-part-two.gmi", "03-two.gmi", "index.gmi"]
-    assert "# Notes" in (out / "03-two.gmi").read_text()
-    assert "=> 03-two.gmi Notes" in (out / "index.gmi").read_text()
+    assert "# Notes" in (out / "03-two.gmi").read_text("utf-8")
+    assert "=> 03-two.gmi Notes" in (out / "index.gmi").read_text("utf-8")
 
 
 def test_link_labels_and_images(book):
@@ -192,61 +191,63 @@ def make_gpub_source(path, edit=lambda files: None):
 
 
 def to_gpub(tmp_path, edit=lambda files: None, **kw):
-    src = make_gpub_source(tmp_path / "b.epub", edit)
-    out = tmp_path / "b.gpub"
-    result = convert_gempub(src, str(out), Options(**{"nav": False, "min_chars": 0, **kw}))
-    z = zipfile.ZipFile(out)
-    return z, {n: z.read(n).decode() for n in z.namelist() if n.endswith((".gmi", ".txt"))}, result
+    """The converted book as a reader gets it, and the text of its pages."""
+    converted = convert_epub(make_gpub_source(tmp_path / "b.epub", edit), Options(**{"min_chars": 0, **kw}))
+    book = Gempub.open(io.BytesIO(converted.to_bytes()))
+    return book, {p: book.read(p) for p in book.files if p.endswith(".gmi")}
 
 
-def index_links(text):
-    return [ln.split()[1] for ln in text.splitlines() if ln.startswith("=>")]
+def paths(book):
+    return [p.path for p in book.pages]
 
 
 def test_gpub(tmp_path):
-    z, text, _ = to_gpub(tmp_path)
-    assert text["metadata.txt"] == (
-        "title: Test Book\ngpubVersion: 1.0.0\nindex: index.gmi\nauthor: Ann Author\nlanguage: en\n"
-        "description: A small book.\ncover: assets/images/a picture.png\n")
-    assert "assets/images/a picture.png" in z.namelist()
+    book, text = to_gpub(tmp_path)
+    assert book.metadata == {
+        "title": "Test Book", "gpubVersion": "1.0.0", "index": "index.gmi", "author": "Ann Author",
+        "language": "en", "description": "A small book.", "cover": "assets/images/a picture.png"}
+    assert book.cover in book.files
     # only the chapters, in order: a cover link would be the first "chapter"
-    assert index_links(text["index.gmi"]) == ["01-one.gmi", "02-one-part-two.gmi", "03-two.gmi", "04-notes.gmi"]
+    assert paths(book) == ["01-one.gmi", "02-one-part-two.gmi", "03-two.gmi", "04-notes.gmi"]
     assert text["01-one.gmi"].startswith("# Chapter One\n")
     assert "Contents" not in text["01-one.gmi"]  # no navigation links
-    for page in text.values():
-        for target in index_links(page):
-            assert "://" in target or unquote(target) in z.namelist()
+    assert [p for p in check(book) if p.level == "error"] == []
 
 
-def test_gpub_metadata_dates(tmp_path):
+def test_gpub_nav(tmp_path):
+    _, text = to_gpub(tmp_path, nav=True)
+    assert "=> index.gmi \u2191 Contents" in text["01-one.gmi"]
+
+
+def test_gpub_dates(tmp_path):
     def edit(files):
         files["OEBPS/content.opf"] = files["OEBPS/content.opf"].replace("</metadata>", """
             <dc:date>1937-05</dc:date><dc:rights>Line one
             line two</dc:rights><meta property="dcterms:modified">2020-01-02T03:04:05Z</meta></metadata>""")
-    _, text, _ = to_gpub(tmp_path, edit)
-    meta = text["metadata.txt"].splitlines()
-    assert {"published: 1937", "revisionDate: 2020-01-02", "copyright: Line one line two"} <= set(meta)
+    meta = to_gpub(tmp_path, edit)[0].metadata
+    assert meta["published"] == "1937" and "publishDate" not in meta
+    assert meta["revisionDate"] == "2020-01-02"
+    assert meta["copyright"] == "Line one line two"
 
 
-def test_gpub_full_and_unknown_dates():
-    meta = lambda d: metadata_text(Book(None, "", date=d), "T", None)
-    assert "publishDate: 1981-02-01\n" in meta("1981-02-01T00:00:00+00:00")
-    assert "ublish" not in meta("0101-01-01T00:00:00+00:00")
-    assert "ublish" not in meta("1981-13-45")
+def test_full_date():
+    assert _full_date("1981-02-01T00:00:00+00:00") == "1981-02-01"
+    assert _full_date("0101-01-01T00:00:00+00:00") == ""  # Calibre's "unknown"
+    assert _full_date("1981-13-45") == _full_date("1981") == ""
 
 
 def test_gpub_pages_missing_from_toc_are_in_reading_order(tmp_path):
     def edit(files):
         files["OEBPS/nav.xhtml"] = files["OEBPS/nav.xhtml"].replace('<li><a href="text/ch2.xhtml">Two</a></li>', "")
-    _, text, _ = to_gpub(tmp_path, edit)
-    assert index_links(text["index.gmi"]) == [
+    book, text = to_gpub(tmp_path, edit)
+    assert paths(book) == [
         "01-one.gmi", "02-one-part-two.gmi", "03-chapter-two.gmi", "04-notes.gmi"]
 
 
 def test_gpub_links_each_page_once(tmp_path):
-    _, text, _ = to_gpub(tmp_path, min_chars=60)
+    book, text = to_gpub(tmp_path, min_chars=60)
     assert "=> 03-two.gmi Two / Notes\n" in text["index.gmi"]
-    _, text, _ = to_gpub(tmp_path, split=False)
+    book, text = to_gpub(tmp_path, split=False)
     assert "=> 01-one.gmi One\n* · One, part two\n=> 02-two.gmi Two\n" in text["index.gmi"]
 
 
@@ -254,8 +255,8 @@ def test_gpub_contents_page_becomes_the_index(tmp_path):
     def edit(files):
         files["OEBPS/content.opf"] = files["OEBPS/content.opf"].replace("<spine>", '<spine><itemref idref="nav"/>')
         files["OEBPS/text/ch2.xhtml"] = CH2.replace("Middle.", 'Back to <a href="../nav.xhtml">contents</a>.')
-    _, text, _ = to_gpub(tmp_path, edit)
-    assert index_links(text["index.gmi"])[0] == "01-one.gmi"
+    book, text = to_gpub(tmp_path, edit)
+    assert paths(book)[0] == "01-one.gmi"
     assert "=> index.gmi contents\n" in text["03-two.gmi"]
 
 
@@ -274,27 +275,43 @@ def test_image_extension_matches_content():
     assert to_png_or_jpeg("a.JPG", "image/jpeg", b"\xff\xd8\xff")[0] == "a.JPG"
 
 
-def test_gpub_warns_about_undescribed_images(tmp_path):
+def test_gpub_undescribed_images(tmp_path):
     def edit(files):
         files["OEBPS/text/ch2.xhtml"] = CH2.replace("Middle.", '<img src="../images/other.png"/>')
         files["OEBPS/images/other.png"] = "\x89PNG other"
-    _, text, result = to_gpub(tmp_path, edit)
+    book, text = to_gpub(tmp_path, edit)
     assert "=> assets/images/a%20picture.png [Cover image]" in text["01-one.gmi"]
-    assert result.warnings == ["1 image link(s) have no description in the EPUB; labelled just [Image]"]
+    assert [str(p) for p in check(book)] == [
+        "warning: 03-two.gmi: image without a real description: assets/images/other.png"]
 
 
-def test_cli_gpub(tmp_path, capsys):
-    src = str(make_epub(tmp_path / "b.epub"))
-    main(["--gpub", src])
-    assert (tmp_path / "b.gpub").exists()
-    main([src, str(tmp_path / "other.gpub")])
-    assert zipfile.is_zipfile(tmp_path / "other.gpub")
-    with pytest.raises(SystemExit):
-        main(["--gpub", src])  # exists already
-    main(["--gpub", "-f", src])
-    with pytest.raises(SystemExit):
-        main(["--gpub", "--single", "-f", src])
-    assert not list(tmp_path.glob("*.part"))
+def test_gpub_cannot_be_a_single_page(tmp_path):
+    with pytest.raises(GempubError):
+        to_gpub(tmp_path, single=True)
+
+
+def test_bad_epubs(tmp_path):
+    bad = tmp_path / "bad.epub"
+    bad.write_bytes(b"nope")
+    with pytest.raises(GempubError, match="not a ZIP"):
+        convert_epub(bad)
+    with zipfile.ZipFile(bad, "w") as z:
+        z.writestr("a", "b")
+    with pytest.raises(GempubError, match="valid EPUB"):
+        convert_epub(bad)
+
+
+@pytest.mark.parametrize("uri, drm", [("OEBPS/text/ch1.xhtml", True), ("OEBPS/fonts/a.otf", False)])
+def test_drm(tmp_path, uri, drm):
+    def edit(files):
+        files["META-INF/encryption.xml"] = (
+            '<encryption xmlns:e="http://www.w3.org/2001/04/xmlenc#"><e:EncryptedData><e:CipherData>'
+            f'<e:CipherReference URI="{uri}"/></e:CipherData></e:EncryptedData></encryption>')
+    if drm:
+        with pytest.raises(GempubError, match="DRM"):
+            to_gpub(tmp_path, edit)
+    else:
+        to_gpub(tmp_path, edit)
 
 
 def test_assets_stay_inside_the_output_directory(tmp_path):
@@ -310,5 +327,26 @@ def test_assets_stay_inside_the_output_directory(tmp_path):
         for n, d in files.items():
             z.writestr(n, d)
     out = tmp_path / "x" / "y" / "out"
-    for f in convert(str(src), str(out)):
+    for f in epub_to_capsule(str(src), str(out)):
         assert (out / f).resolve().is_relative_to(out.resolve())
+
+
+def test_cli_convert(tmp_path):
+    from gempub.cli import main
+
+    def run(*args):
+        with pytest.raises(SystemExit) as e:
+            main(["convert", *map(str, args)])
+        return e.value.code
+
+    src = make_epub(tmp_path / "b.epub")
+    assert run(src) == 0
+    assert Gempub.open(tmp_path / "b.gpub").title == "Test Book"
+    assert "already exists" in run(src)
+    assert run("-f", src) == 0
+    assert "single page" in run("-f", "--single", src)
+    capsule = tmp_path / "capsule"
+    assert run(src, "--capsule", capsule, "--single") == 0
+    assert (capsule / "index.gmi").exists()
+    assert "not empty" in run(src, "--capsule", capsule)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["b.epub", "b.gpub", "capsule"]

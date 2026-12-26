@@ -3,3 +3,6 @@ __pycache__/
 *.egg-info/
 /test-out/
 /samples/
+.pytest_cache/
+dist/
+*.gpub

@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import os
 import posixpath
 import re
+import zlib
 import zipfile
 from dataclasses import dataclass, field
+from pathlib import Path
 from urllib.parse import unquote, urldefrag
 from xml.etree import ElementTree as ET
 
+from ..book import GempubError
 from .html import parse_html, text_of
 
 
@@ -63,8 +67,17 @@ class Book:
     cover: str | None = None  # path of cover image
     nav_path: str | None = None  # the EPUB 3 contents page
 
+    def __enter__(self) -> "Book":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.zf.close()
+
     def read(self, path: str) -> bytes:
-        return self.zf.read(path)
+        try:
+            return self.zf.read(path)
+        except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, NotImplementedError) as e:
+            raise GempubError(f"The EPUB is damaged: {path} can't be unpacked ({e}).") from e
 
     def exists(self, path: str) -> bool:
         try:
@@ -91,11 +104,37 @@ def decode(data: bytes) -> str:
         return data.decode("utf-8", errors="replace")
 
 
-def open_epub(path: str) -> Book:
-    zf = zipfile.ZipFile(path)
+def open_epub(path: str | os.PathLike) -> Book:
+    try:
+        zf = zipfile.ZipFile(path)
+    except zipfile.BadZipFile as e:
+        raise GempubError("It isn't an EPUB book, or it's damaged (not a ZIP archive).") from e
+    try:
+        book = _read_package(zf)
+        _refuse_drm(book)
+    except (KeyError, StopIteration, ET.ParseError) as e:
+        zf.close()
+        raise GempubError(f"It isn't a valid EPUB book ({e or 'no package file'}).") from e
+    except BaseException:
+        zf.close()
+        raise
+    book.title = book.title or Path(path).stem
+    return book
+
+
+def _refuse_drm(book: Book) -> None:
+    """encryption.xml also lists obfuscated fonts, which don't matter: look for chapters."""
+    if book.exists("META-INF/encryption.xml"):
+        encryption = ET.fromstring(book.read("META-INF/encryption.xml"))
+        encrypted = {unquote(e.get("URI", "")) for e in _find_all(encryption, "CipherReference")}
+        if encrypted & set(book.spine):
+            raise GempubError("The EPUB is copy-protected (DRM), so its text can't be read.")
+
+
+def _read_package(zf: zipfile.ZipFile) -> Book:
     container = ET.fromstring(zf.read("META-INF/container.xml"))
     rootfile = next(e for e in _find_all(container, "rootfile"))
-    opf_path = rootfile.get("full-path")
+    opf_path = rootfile.get("full-path") or ""
     book = Book(zf=zf, opf_path=opf_path)
     opf = ET.fromstring(zf.read(opf_path))
 

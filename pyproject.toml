@@ -1,17 +1,36 @@
 [project]
-name = "epub2gemini"
+name = "gempub"
 version = "0.1.0"
-description = "Convert EPUB books into Gemini capsules (gemtext)"
+description = "Create, check and read Gempub (.gpub) e-books, and convert EPUB books to Gempub or Gemini capsules"
 readme = "README.md"
+authors = [
+    { name = "Humberto Alves" }
+]
 requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["gempub", "gpub", "epub", "ebook", "gemini", "gemini-protocol", "gemtext", "smallweb"]
+classifiers = [
+    "Environment :: Console",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Text Processing :: Markup",
+]
 dependencies = []
 
+[project.urls]
+Repository = "https://github.com/hjalves/gempub"
+Specification = "https://codeberg.org/oppenlab/gempub"
+
 [project.scripts]
-epub2gemini = "epub2gemini.cli:main"
+gempub = "gempub.cli:main"
 
 [build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+requires = ["uv_build>=0.13.12,<0.14.0"]
+build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
